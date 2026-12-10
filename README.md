@@ -43,9 +43,9 @@ git clone https://github.com/LeonardoKaftal/SharpTorrent.git
 cd SharpTorrent
 cd SharpTorrent
 dotnet build
-dotnet run -- path/to/file.torrent path/to/download/folder
+dotnet run path/to/file.torrent path/to/download/folder
 # Or pass a 40-character hex or 32-character base32 v1 infohash
-dotnet run -- INFOHASH path/to/download/folder
+dotnet run INFOHASH path/to/download/folder
 ```
 
 
