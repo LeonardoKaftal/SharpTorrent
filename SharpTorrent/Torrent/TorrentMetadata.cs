@@ -5,9 +5,11 @@ using Microsoft.Extensions.Logging;
 using SharpTorrent.Bencode;
 using SharpTorrent.P2P;
 using SharpTorrent.Tracker;
+using SharpTorrent.Tracker.Dht;
 using SharpTorrent.Tracker.Http;
 using SharpTorrent.Tracker.Udp;
 using SharpTorrent.Utils;
+using static SharpTorrent.Utils.Utils;
 
 namespace SharpTorrent.Torrent;
 
@@ -20,6 +22,7 @@ public class TorrentMetadata
     private readonly byte[] _infoHash;
     private readonly string _peerId;
     private readonly ulong _torrentLength;
+    private readonly ConcurrentDictionary<IPEndPoint, Peer>? _discoveredPeers;
     
     public TorrentMetadata(byte[] bencode,string? pathToDownloadFolder = null )
     {
@@ -59,11 +62,36 @@ public class TorrentMetadata
         _torrentLength = Info.Length ?? Info.Files!.Select(file => file.Length).Aggregate(0UL, (acc, val) => acc + val);
     }
 
+    public TorrentMetadata(
+        byte[] infoDictionaryBytes,
+        byte[] expectedInfoHash,
+        string pathToDownloadFolder,
+        ConcurrentDictionary<IPEndPoint, Peer> discoveredPeers)
+    {
+        if (expectedInfoHash.Length != 20 ||
+            !SHA1.HashData(infoDictionaryBytes).AsSpan().SequenceEqual(expectedInfoHash))
+        {
+            throw new FormatException("Invalid torrent metadata: info hash did not match");
+        }
+
+        var parsedInfo = new BencodeParser().ParseBencode(infoDictionaryBytes) as Dictionary<string, object>
+                         ?? throw new FormatException("Invalid torrent metadata: info dictionary is not a dictionary");
+        _pathToDownloadFolder = pathToDownloadFolder;
+        Announce = string.Empty;
+        Info = new TorrentInfo(parsedInfo, pathToDownloadFolder);
+        _infoHash = expectedInfoHash.ToArray();
+        _peerId = GeneratePeerId();
+        _torrentLength = Info.Length ?? Info.Files!.Select(file => file.Length).Aggregate(0UL, (acc, val) => acc + val);
+        _discoveredPeers = discoveredPeers;
+    }
+
     public TorrentMetadata(string pathToTorrent, string pathToDownloadFolder)
         : this(File.ReadAllBytes(pathToTorrent), pathToDownloadFolder) {}
 
     private async Task<ConcurrentDictionary<IPEndPoint, Peer>> GetPeers(int maxConns)
     {
+        if (_discoveredPeers is not null) return _discoveredPeers;
+
         _announceList.Insert(0, Announce);
         const int port = 6881;
         
@@ -71,7 +99,26 @@ public class TorrentMetadata
         var udpRequest = new UdpTrackerConnectionRequest(_infoHash, _peerId, left: _torrentLength, maxConns, key);
         var httpRequest = new HttpTrackerRequest(_infoHash, _peerId, port, 0, 0, left: _torrentLength, 0);
         var trackerManager = new TrackerManager(httpRequest, udpRequest);
-        return await trackerManager.AggregatePeersFromTrackers(maxConns, _announceList);
+        var trackerPeers = await trackerManager.AggregatePeersFromTrackers(maxConns, _announceList);
+        if (trackerPeers.Count >= maxConns) return trackerPeers;
+
+        Singleton.Logger.LogInformation(
+            "Trackers found {PeerCount} peers, querying DHT for more",
+            trackerPeers.Count);
+        var dhtResult = await new DhtClient().GetPeersAsync(_infoHash, maxConns);
+        return dhtResult switch
+        {
+            DhtPeersFound found => MergePeersDictionary(trackerPeers, found.Peers, maxConns),
+            DhtLookupError error => LogDhtFailure(error, trackerPeers)
+        };
+    }
+
+    private static ConcurrentDictionary<IPEndPoint, Peer> LogDhtFailure(
+        DhtLookupError error,
+        ConcurrentDictionary<IPEndPoint, Peer> peers)
+    {
+        Singleton.Logger.LogWarning("DHT peer lookup failed: {Error}", error.Message);
+        return peers;
     }
     
     private string GeneratePeerId()

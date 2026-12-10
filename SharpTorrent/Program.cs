@@ -1,5 +1,4 @@
-﻿using System.Reflection;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using SharpTorrent.Torrent;
 using SharpTorrent.Utils;
 
@@ -10,7 +9,7 @@ async Task Main()
 {
     if (args.Length < 2)
     {
-        Console.WriteLine("USAGE: SharpTorrent [TORRENT-PATH] [DOWNLOAD-PATH] optional:[MAX-NUMBER-OF-CONNECTION]");
+        Console.WriteLine("USAGE: SharpTorrent [TORRENT-PATH|INFOHASH] [DOWNLOAD-PATH] optional:[MAX-NUMBER-OF-CONNECTION]");
         return;
     }
 
@@ -30,10 +29,14 @@ async Task Main()
         Singleton.Logger.LogWarning($"Banner.txt not found at: {bannerPath}");
     }
 
-    var torrentPath = args[0];
+    var source = args[0];
     var downloadPath = args[1];
     if (!IsValidPath(downloadPath)) throw new ArgumentException("download path provided by argument is malformed");
-    var torrent = new TorrentMetadata(torrentPath, downloadPath);
+    var isTorrentFile = File.Exists(source);
+    var isInfoHash = TorrentInfoHash.TryParse(source, out var infoHash);
+    if (!isTorrentFile && !isInfoHash)
+        throw new ArgumentException("Input must be an existing torrent file or a 40-character hex/32-character base32 infohash");
+
     // default value
     var maxConns = 120;
 
@@ -42,14 +45,25 @@ async Task Main()
         if (int.TryParse(args[2], out var num)) maxConns = num;
         else Singleton.Logger.LogError("ERROR: impossible to parse maxConns parameter, USING DEFAULT VALUE");
     }
+    if (maxConns <= 0) throw new ArgumentOutOfRangeException(nameof(maxConns), "Maximum connections must be positive");
 
-    var isDownloaded = await torrent.Download(maxConns);
+    async Task<bool> DownloadOnce()
+    {
+        if (isTorrentFile)
+        {
+            var torrent = new TorrentMetadata(source, downloadPath);
+            return await torrent.Download(maxConns);
+        }
+
+        return await new InfoHashDownloadService().DownloadAsync(infoHash, downloadPath, maxConns);
+    }
+
+    var isDownloaded = await DownloadOnce();
     // try one last time
     if (!isDownloaded)
     {
         Singleton.Logger.LogWarning("Attempting to download the torrent a second time");
-        torrent = new TorrentMetadata(torrentPath, downloadPath);
-        await torrent.Download(maxConns);
+        await DownloadOnce();
     }
 }
 

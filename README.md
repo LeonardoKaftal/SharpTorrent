@@ -8,6 +8,7 @@
 
 - ✅ **Supports both IPv4 and IPv6**
 - ✅ **UDP tracker support**
+- ✅ **Trackerless v1 downloads** from hex/base32 infohash using the Mainline DHT and peer metadata exchange
 - ✅ **Handles multiple peer connections**
 - ✅ **Download state recovery** after interruptions
 - ✅ Fully handles **Bitfield, Request, Piece, Choke/Unchoke** messages
@@ -32,7 +33,6 @@
 ## 🧪 Features in Progress
 
 - ⏳ Support for **Magnet Links**
-- ⏳ **DHT (Distributed Hash Table)** support
 
 ---
 
@@ -44,6 +44,8 @@ cd SharpTorrent
 cd SharpTorrent
 dotnet build
 dotnet run -- path/to/file.torrent path/to/download/folder
+# Or pass a 40-character hex or 32-character base32 v1 infohash
+dotnet run -- INFOHASH path/to/download/folder
 ```
 
 

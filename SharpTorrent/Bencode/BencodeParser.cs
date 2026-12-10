@@ -12,11 +12,22 @@ public class BencodeParser
    
    public object ParseBencode(byte[] bencode)
    {
+      return ParseBencodeCore(bencode, allowTrailingData: false, out _);
+   }
+
+   public object ParseBencodePrefix(byte[] bencode, out int consumedBytes)
+   {
+      return ParseBencodeCore(bencode, allowTrailingData: true, out consumedBytes);
+   }
+
+   private object ParseBencodeCore(byte[] bencode, bool allowTrailingData, out int consumedBytes)
+   {
       _index = 0;
       InfoBytes = null;
       if (bencode.Length == 0) throw new FormatException($"Invalid bencode: Is empty");
       var parsedValue = ParseValue(bencode, isRoot: true);
-      if (_index != bencode.Length)
+      consumedBytes = _index;
+      if (!allowTrailingData && _index != bencode.Length)
          throw new FormatException("Invalid bencode: trailing data after root value");
       switch (parsedValue)
       {
@@ -66,6 +77,12 @@ public class BencodeParser
            case "pieces":
               value = HandleNonUtf8String(bencode);
               break;
+           case "id" or "info_hash" or "target" or "token" or "nodes" or "nodes6" or "t":
+              value = HandleNonUtf8String(bencode);
+              break;
+           case "values":
+              value = HandleByteStringList(bencode);
+              break;
            case "peers" or "peers6":
                 var startingIndex = _index;
                 var peersValue = ParseValue(bencode);
@@ -112,6 +129,20 @@ public class BencodeParser
       _index++;
       
       return toReturn;
+   }
+
+   private List<object> HandleByteStringList(byte[] bencode)
+   {
+      if (_index >= bencode.Length || bencode[_index] != 'l')
+         throw new FormatException("Invalid bencode: expected a list of byte strings");
+      _index++;
+      List<object> values = [];
+      while (_index < bencode.Length && bencode[_index] != 'e')
+         values.Add(HandleNonUtf8String(bencode));
+      if (_index >= bencode.Length)
+         throw new FormatException("Invalid bencode: unterminated byte string list");
+      _index++;
+      return values;
    }
 
    private string HandleString(byte[] bencode)

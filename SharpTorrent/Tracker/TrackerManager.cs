@@ -11,21 +11,12 @@ namespace SharpTorrent.Tracker;
 
 public class TrackerManager(HttpTrackerRequest httpTrackerRequest, UdpTrackerConnectionRequest udpTrackerConnectionRequest)
 {
-    private readonly ConcurrentBag<string> _failedTracker = [];
-    
     public async Task<ConcurrentDictionary<IPEndPoint, Peer>> AggregatePeersFromTrackers(int maxConns, List<string> announceList)
     {
         Singleton.Logger.LogInformation("TRYING TO GET PEERS");
         var peerDict = await GetPeersFromTrackers(announceList, maxConns);
 
-        if (peerDict.Count < maxConns)
-        {
-            Singleton.Logger.LogWarning("Not enough peers have been found from trackers, trying to get more from previous tracker that failed the peers transmission");
-            var secondGroup = await GetPeersFromTrackers(_failedTracker.ToList(), maxConns);
-            peerDict = MergePeersDictionary(peerDict, secondGroup, maxConns);
-        }
-
-        if (peerDict.IsEmpty) Singleton.Logger.LogCritical("CRITICAL ERROR, NO PEER HAS BEEN FOUND FOR DOWNLOADING THE TORRENT, ABORTING DOWNLOAD");
+        if (peerDict.IsEmpty) Singleton.Logger.LogWarning("Trackers returned no peers");
         return peerDict;
     }
 
@@ -41,7 +32,6 @@ public class TrackerManager(HttpTrackerRequest httpTrackerRequest, UdpTrackerCon
             if (response.FailureReason != null)
             {
                 Singleton.Logger.LogWarning("CLOSING CONNECTION WITH A TRACKER: {FailureReason}", response.FailureReason);
-                _failedTracker.Add(response.Announce);
             }
             else peerDict = MergePeersDictionary(peerDict, response.Peers, maxConns);
             i++;
