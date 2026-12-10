@@ -51,7 +51,9 @@ public class TorrentMetadata
             }
         }
 
-        _infoHash = BuildInfoHash();
+        _infoHash = bencodeParser.InfoBytes is { } infoBytes
+            ? SHA1.HashData(infoBytes)
+            : throw new FormatException("Invalid torrent: info dictionary bytes are missing");
         _peerId = GeneratePeerId();
         
         _torrentLength = Info.Length ?? Info.Files!.Select(file => file.Length).Aggregate(0UL, (acc, val) => acc + val);
@@ -70,13 +72,6 @@ public class TorrentMetadata
         var httpRequest = new HttpTrackerRequest(_infoHash, _peerId, port, 0, 0, left: _torrentLength, 0);
         var trackerManager = new TrackerManager(httpRequest, udpRequest);
         return await trackerManager.AggregatePeersFromTrackers(maxConns, _announceList);
-    }
-    
-    private byte[] BuildInfoHash()
-    {
-        BencodeEncoder bencodeEncoder = new();
-        var bencodeBytes = bencodeEncoder.EncodeToBencode(Info.InfoDict);
-        return SHA1.HashData(bencodeBytes);
     }
     
     private string GeneratePeerId()
@@ -109,7 +104,7 @@ public class TorrentMetadata
         if (_pathToDownloadFolder == null) throw new FormatException("Trying to download the torrent without specifying the base path for download");
         // for single torrent file path
         _pathToDownloadFolder = Path.Combine(_pathToDownloadFolder, ((Info.Name ?? "downloaded") + "_torrent"));
-        var stateFilePath = Path.Combine(_pathToDownloadFolder, $".{Info.Name}.state");
+        var stateFilePath = Path.Combine(_pathToDownloadFolder, $".{Convert.ToHexString(_infoHash)}.state");
         _pathToDownloadFolder = Path.Combine(_pathToDownloadFolder, Info.Name ?? "download"); 
         
         

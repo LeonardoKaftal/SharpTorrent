@@ -68,7 +68,13 @@ public class TrackerManager(HttpTrackerRequest httpTrackerRequest, UdpTrackerCon
             {
                 Singleton.Logger.LogInformation("Trying to get peers from UDP tracker {Announce}", announce);
                 var udpResponse = await udpTrackerConnectionRequest.SendAsync(announce);
-                return new TrackerResponse(udpResponse.Interval, udpResponse.Peers, FailureReason: udpResponse.FailureReason, announce);
+                return udpResponse switch
+                {
+                    UdpTrackerAnnounceResponse response =>
+                        new TrackerResponse(response.Interval, response.Peers, null, announce),
+                    UdpTrackerError error =>
+                        new TrackerResponse(0, [], error.Message, announce)
+                };
             }
             default:
                 return new TrackerResponse(0, [], FailureReason: $"$tracker {announce} is not supported because {uriScheme} protocol is not supported", announce);

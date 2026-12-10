@@ -22,7 +22,11 @@ public class TorrentInfo
         {
             Pieces = (byte[])InfoDict["pieces"];
             PieceLength = (uint)(int)(long)InfoDict["piece length"];
-            if (InfoDict.TryGetValue("name", out var name)) Name = (string)(name);
+            if (InfoDict.TryGetValue("name", out var name))
+            {
+                Name = (string)name;
+                ValidatePathComponent(Name, "name");
+            }
             if (InfoDict.TryGetValue("private", out var priv))
             {
                 Private = (ushort)(short)(int)(long)priv;
@@ -40,12 +44,25 @@ public class TorrentInfo
                     if (fileDict.Count == 0) throw new FormatException("Invalid torrent: file tree can't be empty");
                     var lengthField = (ulong)(long)fileDict["length"];
                     // field passed by argument by the user, could be null in unit test 
-                    var downloadPath = pathToDownload ?? "";
-                    downloadPath = Path.Combine(downloadPath, Name ?? "") + "_torrent";
-                    var baseFilePath = string.Join("/", (fileDict["path"] as IEnumerable<object> ??
-                                                         throw new FormatException(
-                                                             "Invalid torrent: path field in the files tree is not present")));
-                    var obtainedPath = Path.Combine(downloadPath, baseFilePath);
+                    var pathParts = (fileDict["path"] as IEnumerable<object> ??
+                                     throw new FormatException(
+                                         "Invalid torrent: path field in the files tree is not present"))
+                        .Select(part => part as string ??
+                                        throw new FormatException("Invalid torrent: path components must be strings"))
+                        .ToArray();
+                    if (pathParts.Length == 0)
+                        throw new FormatException("Invalid torrent: file path cannot be empty");
+                    foreach (var part in pathParts) ValidatePathComponent(part, "path");
+
+                    var downloadPath = Path.Combine(pathToDownload ?? "", (Name ?? "") + "_torrent");
+                    var root = Path.GetFullPath(downloadPath);
+                    var obtainedPath = Path.GetFullPath(pathParts.Aggregate(root, Path.Combine));
+                    var rootPrefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+                    var comparison = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    if (!obtainedPath.StartsWith(rootPrefix, comparison))
+                        throw new FormatException("Invalid torrent: file path escapes the download directory");
                     Files.Add(new TorrentFile(lengthField, obtainedPath));
                 }
             }
@@ -60,5 +77,12 @@ public class TorrentInfo
         {
             throw new FormatException("INVALID TORRENT: ERROR while dereferencing Info dictionary, the torrent was malformed because a found value was of the wrong type: " + ex);
         }
+    }
+
+    private static void ValidatePathComponent(string component, string field)
+    {
+        if (string.IsNullOrWhiteSpace(component) || component is "." or ".." ||
+            Path.IsPathRooted(component) || component.Contains('/') || component.Contains('\\'))
+            throw new FormatException($"Invalid torrent: unsafe {field} component");
     }
 }

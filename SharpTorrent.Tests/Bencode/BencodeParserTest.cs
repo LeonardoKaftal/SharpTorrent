@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using FluentAssertions;
 using JetBrains.Annotations;
@@ -86,5 +87,32 @@ public class BencodeParserTest
     
         // then
         act.Should().Throw<FormatException>().WithMessage("Invalid bencode: *");
+    }
+
+    [Fact]
+    public void BencodeParser_PreservesRawInfoDictionaryAndParsesEmptyList()
+    {
+        var info = Encoding.ASCII.GetBytes(
+            "d4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrst6:lengthi1ee");
+        var torrent = Encoding.ASCII.GetBytes("d8:announce17:http://x/announce4:info")
+            .Concat(info)
+            .Concat("e"u8.ToArray())
+            .ToArray();
+        var parser = new BencodeParser();
+
+        parser.ParseBencode(torrent);
+
+        parser.InfoBytes.Should().Equal(info);
+        parser.ParseBencode("le"u8.ToArray()).Should().BeEquivalentTo(new List<object>());
+    }
+
+    [Fact]
+    public void BencodeParser_RejectsTruncatedStringWithFormatException()
+    {
+        var parser = new BencodeParser();
+
+        var act = () => parser.ParseBencode("1"u8.ToArray());
+
+        act.Should().Throw<FormatException>();
     }
 }

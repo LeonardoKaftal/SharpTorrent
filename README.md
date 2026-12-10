@@ -24,7 +24,7 @@
 
 ## Requirements
 
-- .NET 9.0+
+- .NET 11.0+
 - Compatible with Windows, Linux, and macOS
 
 ---

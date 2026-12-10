@@ -10,43 +10,74 @@ namespace SharpTorrent.Tracker.Udp;
 
 public class UdpTrackerConnectionRequest(byte[] infoHash, string peerId, ulong left, int peersWanted, uint key)
 {
-    private long _connectionId = 0;
-    
-    public async Task<UdpTrackerAnnounceResponse> SendAsync(string announce)
+    private long _connectionId;
+
+    public async Task<UdpTrackerResult> SendAsync(string announce)
     {
-        var transactionId = (uint)RandomNumberGenerator.GetInt32(1,int.MaxValue);
+        if (!Uri.TryCreate(announce, UriKind.Absolute, out var uri) ||
+            uri.Scheme != "udp" ||
+            uri.Port is < 1 or > ushort.MaxValue)
+        {
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.InvalidAnnounce,
+                $"Invalid UDP tracker URI: {announce}");
+        }
+
+        var transactionId = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         var connectionRequest = FormConnectionRequest(transactionId);
-        var uri = new Uri(announce);
-        var responses = new List<UdpTrackerAnnounceResponse>();
-        
+        IPAddress[] addresses;
         try
         {
-            var addresses = await Dns.GetHostAddressesAsync(uri.Host);
-            if (addresses.Length == 0) return new UdpTrackerAnnounceResponse($"Impossible to find ip for tracker {announce} trough DNS");
-            foreach (var address in addresses)
+            addresses = await Dns.GetHostAddressesAsync(uri.Host);
+        }
+        catch (Exception exception) when (exception is SocketException or ArgumentException)
+        {
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.DnsFailure,
+                $"Could not resolve UDP tracker {announce}: {exception.Message}");
+        }
+
+        if (addresses.Length == 0)
+        {
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.DnsFailure,
+                $"No addresses found for UDP tracker {announce}");
+        }
+
+        var responses = new List<UdpTrackerResult>();
+        foreach (var address in addresses)
+        {
+            var endPoint = new IPEndPoint(address, uri.Port);
+            try
             {
-                var endPoint = new IPEndPoint(address, uri.Port);
-                using var udpClient = endPoint.AddressFamily == AddressFamily.InterNetwork ? new UdpClient(AddressFamily.InterNetwork) : new UdpClient(AddressFamily.InterNetworkV6);
-                
-                // send connection request
+                using var udpClient = endPoint.AddressFamily == AddressFamily.InterNetwork
+                    ? new UdpClient(AddressFamily.InterNetwork)
+                    : new UdpClient(AddressFamily.InterNetworkV6);
                 await udpClient.SendAsync(connectionRequest, endPoint);
+
                 var receivedResponse = await UdpReceiveAsyncWithTimer(udpClient, 5);
-                
-                if (receivedResponse == null) return new UdpTrackerAnnounceResponse($"Tracker {announce} did not respond in time to UDP connection request");
-                
-                if (!ConnectionResponseIsValid(receivedResponse?.Buffer!, transactionId)) 
+                if (receivedResponse is null)
                 {
-                    var error = $"Tracker {announce} have not sent a valid response to UDP connection request";
-                    return new UdpTrackerAnnounceResponse(error);
+                    return new UdpTrackerError(
+                        UdpTrackerErrorKind.Timeout,
+                        $"Tracker {announce} did not respond to the UDP connection request");
+                }
+
+                if (!TryReadConnectionId(receivedResponse.Value.Buffer, transactionId, out _connectionId))
+                {
+                    return new UdpTrackerError(
+                        UdpTrackerErrorKind.InvalidConnectionResponse,
+                        $"Tracker {announce} returned an invalid UDP connection response");
                 }
 
                 responses.Add(await GetAnnounceResponse(udpClient, endPoint, announce));
-                
             }
-        }
-        catch (Exception ex)
-        {
-            return new UdpTrackerAnnounceResponse($"Error sending connection request or trying to parse IP trough DNS of {announce}: {ex.Message}");
+            catch (SocketException exception)
+            {
+                return new UdpTrackerError(
+                    UdpTrackerErrorKind.NetworkFailure,
+                    $"UDP connection request to {announce} failed: {exception.Message}");
+            }
         }
 
         return MergeAllIpv4AndIpv6Peers(responses);
@@ -55,58 +86,72 @@ public class UdpTrackerConnectionRequest(byte[] infoHash, string peerId, ulong l
     private static byte[] FormConnectionRequest(uint transactionId)
     {
         const long protocolId = 0x41727101980L;
-        const int action = 0; // connect
-        var buffer = ReverseIfLittleEndian(BitConverter.GetBytes(protocolId))
-            .Concat(ReverseIfLittleEndian(BitConverter.GetBytes(action)))
-            .Concat(ReverseIfLittleEndian(BitConverter.GetBytes(transactionId)))
-            .ToArray();
+        var buffer = new byte[16];
+        BinaryPrimitives.WriteInt64BigEndian(buffer.AsSpan(0, 8), protocolId);
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(8, 4), 0);
+        BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(12, 4), transactionId);
         return buffer;
     }
 
-    private bool ConnectionResponseIsValid(byte[] buff, uint transactionId)
+    private static bool TryReadConnectionId(byte[] buffer, uint transactionId, out long connectionId)
     {
-        if (buff.Length != 16) return false;
-        var action = BinaryPrimitives.ReadInt32BigEndian(buff[0..4]);
-        if (action != 0) return false;
-        var receivedTransactionId = BinaryPrimitives.ReadInt32BigEndian(buff[4..8]);
-        if (receivedTransactionId != transactionId) return false;
-        _connectionId = BinaryPrimitives.ReadInt32BigEndian(buff[8..16]);
+        connectionId = 0;
+        if (buffer.Length != 16 ||
+            BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(0, 4)) != 0 ||
+            BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(4, 4)) != transactionId)
+        {
+            return false;
+        }
+
+        connectionId = BinaryPrimitives.ReadInt64BigEndian(buffer.AsSpan(8, 8));
         return true;
     }
 
-    private async Task<UdpTrackerAnnounceResponse> GetAnnounceResponse(UdpClient udpClient, IPEndPoint endPoint, string announce)
+    private async Task<UdpTrackerResult> GetAnnounceResponse(
+        UdpClient udpClient,
+        IPEndPoint endPoint,
+        string announce)
     {
-        // Form Announce request to send
-        var transactionId = (uint)RandomNumberGenerator.GetInt32(1,int.MaxValue);
+        var transactionId = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         var announceRequest = new UdpTrackerAnnounceRequest(
-            transactionId: transactionId, connectionId: _connectionId, infoHash: infoHash,
-            peerId: peerId, downloaded: 0, left: left, uploaded: 0, key: key,
-            numWant: peersWanted, 
-            (ushort)(short) endPoint.Port
-        );
+            transactionId,
+            _connectionId,
+            infoHash,
+            peerId,
+            downloaded: 0,
+            left,
+            uploaded: 0,
+            key,
+            peersWanted,
+            (ushort)endPoint.Port);
 
-        var response = await announceRequest.SendAsync(udpClient, endPoint, announce);
-        return response;
+        return await announceRequest.SendAsync(udpClient, endPoint, announce);
     }
-    
-    
-    // merge all the ipv4 and ipv6 peers if no error occurred 
-    private static UdpTrackerAnnounceResponse MergeAllIpv4AndIpv6Peers(List<UdpTrackerAnnounceResponse> responses)
+
+    private static UdpTrackerResult MergeAllIpv4AndIpv6Peers(List<UdpTrackerResult> responses)
     {
-        ConcurrentDictionary<IPEndPoint, Peer> superSet = [];
-        var lastFailureReason = "";
-        
+        ConcurrentDictionary<IPEndPoint, Peer> peers = [];
+        UdpTrackerAnnounceResponse? firstSuccess = null;
+        UdpTrackerError? lastError = null;
+
         foreach (var response in responses)
         {
-            if (response.FailureReason != null)
+            switch (response)
             {
-                lastFailureReason = response.FailureReason;
-                continue;
+                case UdpTrackerAnnounceResponse success:
+                    firstSuccess ??= success;
+                    peers = MergePeersDictionary(peers, success.Peers, int.MaxValue);
+                    break;
+                case UdpTrackerError error:
+                    lastError = error;
+                    break;
             }
-            superSet = MergePeersDictionary(superSet, response.Peers, int.MaxValue);
         }
 
-        if (superSet.IsEmpty) return new UdpTrackerAnnounceResponse(lastFailureReason);
-        return new UdpTrackerAnnounceResponse(responses[0].TransactionId, responses[0].Interval, superSet);
+        if (!peers.IsEmpty && firstSuccess is not null)
+            return new UdpTrackerAnnounceResponse(firstSuccess.TransactionId, firstSuccess.Interval, peers);
+
+        return lastError ??
+               new UdpTrackerError(UdpTrackerErrorKind.NoPeers, "UDP trackers returned no peers");
     }
 }

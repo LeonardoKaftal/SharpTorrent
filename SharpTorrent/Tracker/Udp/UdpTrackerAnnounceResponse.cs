@@ -2,79 +2,68 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using Microsoft.Extensions.Logging;
 using SharpTorrent.P2P;
-using SharpTorrent.Utils;
-using static SharpTorrent.Utils.Utils;
 
 namespace SharpTorrent.Tracker.Udp;
 
-public class UdpTrackerAnnounceResponse
+public sealed record UdpTrackerAnnounceResponse(
+    uint TransactionId,
+    uint Interval,
+    ConcurrentDictionary<IPEndPoint, Peer> Peers)
 {
-    private const int Action = 1; // Announce
-    public readonly uint TransactionId;
-    public uint Interval { get; private set; }
-    public ConcurrentDictionary<IPEndPoint, Peer> Peers { get; private set; }
-    public string? FailureReason { get; private set; }
-    private readonly AddressFamily _addressFamily;
+    private const uint AnnounceAction = 1;
 
-    public UdpTrackerAnnounceResponse(uint myTransactionId, byte[] rawAnnounceResponse, AddressFamily addressFamily)
+    public static UdpTrackerResult Parse(
+        uint expectedTransactionId,
+        byte[] response,
+        AddressFamily addressFamily)
     {
-        TransactionId = myTransactionId;
-        _addressFamily = addressFamily;
-        ParseAnnounceResponse(rawAnnounceResponse);
-    }
+        if (response.Length < 20)
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.InvalidResponse,
+                $"Tracker response was too small: expected at least 20 bytes, received {response.Length}");
 
-    public UdpTrackerAnnounceResponse(uint transactionId, uint interval, ConcurrentDictionary<IPEndPoint, Peer> peers)
-    {
-        TransactionId = transactionId;
-        Interval = interval;
-        Peers = peers;
-    }
+        var action = BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(0, 4));
+        if (action != AnnounceAction)
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.InvalidResponse,
+                $"Tracker response action should be {AnnounceAction}, received {action}");
 
-    public UdpTrackerAnnounceResponse(string failureReason)
-    {
-        FailureReason = failureReason;
-        Peers = [];
-    }
+        var transactionId = BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(4, 4));
+        if (transactionId != expectedTransactionId)
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.InvalidResponse,
+                "Tracker response transaction ID did not match the request");
 
-
-    private void ParseAnnounceResponse(byte[] rawAnnounceResponse)
-    {
-        if (rawAnnounceResponse.Length < 20)
-        {
-            FailureReason = "the received response was too small, required 20 bytes but it was " + rawAnnounceResponse.Length;
-            return;
-        }
-
-        var action = BinaryPrimitives.ReadInt32BigEndian(rawAnnounceResponse.AsSpan()[0..4]);
-        if (action != Action)
-        {
-            FailureReason = $"action field was not set to {Action} but was instead {action}";
-        }
-
-        var transactionId = BinaryPrimitives.ReadInt32BigEndian(rawAnnounceResponse.AsSpan()[4..8]);
-        if (TransactionId != transactionId)
-        {
-            FailureReason = "transaction id is different from the one that has been received";
-            return;
-        }
-
-        Interval = (uint) BinaryPrimitives.ReadInt32BigEndian(rawAnnounceResponse.AsSpan()[8..12]);
-        // skipping seeders and leechers
-        var peersBytes = rawAnnounceResponse[20..];
-        
-        // trying to parse peers
+        var interval = BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(8, 4));
+        var peersBytes = response[20..];
         try
-        { 
-            Peers = _addressFamily == AddressFamily.InterNetworkV6 ? 
-                Peer.GetPeers6FromCompactResponse(peersBytes) :
-                Peer.GetPeersFromCompactResponse(peersBytes);
-        }
-        catch (Exception e)
         {
-            Peers = [];
-            FailureReason = "there has been an error trying to evaluate peers in the response: " + e.Message;
+            var peers = addressFamily == AddressFamily.InterNetworkV6
+                ? Peer.GetPeers6FromCompactResponse(peersBytes)
+                : Peer.GetPeersFromCompactResponse(peersBytes);
+            return new UdpTrackerAnnounceResponse(transactionId, interval, peers);
+        }
+        catch (FormatException exception)
+        {
+            return new UdpTrackerError(
+                UdpTrackerErrorKind.InvalidResponse,
+                $"Tracker response contained malformed peers: {exception.Message}");
         }
     }
 }
+
+public enum UdpTrackerErrorKind
+{
+    InvalidAnnounce,
+    DnsFailure,
+    Timeout,
+    InvalidConnectionResponse,
+    InvalidResponse,
+    NetworkFailure,
+    NoPeers
+}
+
+public sealed record UdpTrackerError(UdpTrackerErrorKind Kind, string Message);
+
+public union UdpTrackerResult(UdpTrackerAnnounceResponse, UdpTrackerError);

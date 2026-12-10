@@ -12,14 +12,15 @@ public static class Utils
     // implement a timer for UDP receive response based on the second passed by parameter
     public static async Task<UdpReceiveResult?> UdpReceiveAsyncWithTimer(UdpClient udpClient, int seconds)
     {
-        using var cst = new CancellationTokenSource();
-        var timer = Task.Delay(TimeSpan.FromSeconds(seconds), cst.Token);
-        var receivedPacket = udpClient.ReceiveAsync();
-
-        var completedTask = await Task.WhenAny(receivedPacket, timer);
-        if (completedTask != receivedPacket) return null;
-        await cst.CancelAsync();
-        return await receivedPacket;
+        using var cancellationSource = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        try
+        {
+            return await udpClient.ReceiveAsync(cancellationSource.Token);
+        }
+        catch (OperationCanceledException) when (cancellationSource.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     // utils method used in unit test for quickly concatenating bytes array using concat()

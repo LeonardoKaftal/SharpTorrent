@@ -33,7 +33,17 @@ public class PeerManager(
             // Check if piece is already downloaded (previous state)
             if (Bitfield.HasPiece(_diskManager.MyBitfield, i))
             {
-                _downloadedPieces++;
+                var pieceLength = CalculatePieceLength(i);
+                var savedPiece = await _diskManager.ReadPieceFromDisk(i, 0, pieceLength);
+                if (savedPiece.Buf.Length == pieceLength &&
+                    SHA1.HashData(savedPiece.Buf).SequenceEqual(pieces[i]))
+                {
+                    _downloadedPieces++;
+                    continue;
+                }
+
+                await _diskManager.ClearPieceFromState(i);
+                _workQueue.Enqueue(new PieceWork(i, pieces[i], pieceLength));
                 continue;
             }
             var piece = pieces[i];
@@ -83,7 +93,7 @@ public class PeerManager(
 
         try
         {
-            await peerConn.EstablishConnection(infoHash, peerId);
+            await peerConn.EstablishConnection(infoHash, peerId, (uint)pieces.Length);
 
             do
             {
@@ -98,6 +108,19 @@ public class PeerManager(
                 if (!Bitfield.HasPiece(peerConn.Bitfield, workPiece.Index))
                 {
                     _workQueue.Enqueue(workPiece);
+                    workPiece = null;
+                    var message = await peerConn.ReadMessageWithTimerAsync(TimeSpan.FromMilliseconds(100));
+                    if (message?.Type == MessageType.Have)
+                    {
+                        var index = message.ParseHave();
+                        if (index >= pieces.Length)
+                            throw new ProtocolViolationException("Peer sent a Have message with an invalid piece index");
+                        Bitfield.SetPiece(peerConn.Bitfield, index);
+                    }
+                    else if (message?.Type == MessageType.Bitfield)
+                    {
+                        peerConn.SetBitfield(message.Payload, (uint)pieces.Length);
+                    }
                     continue;
                 }
 

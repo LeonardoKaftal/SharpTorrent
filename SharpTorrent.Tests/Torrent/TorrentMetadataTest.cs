@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using FluentAssertions;
 using JetBrains.Annotations;
@@ -68,5 +72,50 @@ public class TorrentMetadataTest
         var actual = () => new TorrentMetadata(Encoding.UTF8.GetBytes(bencode));
         // then
         actual.Should().Throw<FormatException>().WithMessage("Invalid torrent: *");
+    }
+
+    [Fact]
+    public void TorrentMetadata_RejectsMultiFilePathOutsideDownloadRoot()
+    {
+        var torrent = new Dictionary<string, object>
+        {
+            ["announce"] = "http://tracker.example/announce",
+            ["info"] = new Dictionary<string, object>
+            {
+                ["name"] = "sample",
+                ["piece length"] = 1L,
+                ["pieces"] = new byte[20],
+                ["files"] = new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["length"] = 1L,
+                        ["path"] = new List<object> { "..", "outside.txt" }
+                    }
+                }
+            }
+        };
+        var bytes = new BencodeEncoder().EncodeToBencode(torrent);
+
+        var act = () => new TorrentMetadata(bytes, Path.GetTempPath());
+
+        act.Should().Throw<FormatException>().WithMessage("Invalid torrent: unsafe path component");
+    }
+
+    [Fact]
+    public void TorrentMetadata_HashesTheOriginalInfoDictionaryBytes()
+    {
+        var info = Encoding.ASCII.GetBytes(
+            "d4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrst6:lengthi1ee");
+        var torrent = Encoding.ASCII.GetBytes("d8:announce17:http://x/announce4:info")
+            .Concat(info)
+            .Concat("e"u8.ToArray())
+            .ToArray();
+        var metadata = new TorrentMetadata(torrent);
+        var infoHash = (byte[])typeof(TorrentMetadata)
+            .GetField("_infoHash", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(metadata)!;
+
+        infoHash.Should().Equal(SHA1.HashData(info));
     }
 }

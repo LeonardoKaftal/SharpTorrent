@@ -9,7 +9,7 @@ public class DiskManager : IDisposable
 {
     private readonly List<TorrentFile> _files;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _filesLocks = new();
-    private readonly ConcurrentDictionary<string, FileStream> _filesStreams = new();
+    private readonly ConcurrentDictionary<string, Lazy<FileStream>> _filesStreams = new();
     
     // state file is an hidden file saved in the download files folder, it's needed to resume download if it got interrupted 
     private readonly FileStream _stateFileStream;
@@ -49,7 +49,7 @@ public class DiskManager : IDisposable
             {
                 var directory = Path.GetDirectoryName(file.FilePath);
                 if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-                var fs = _filesStreams.GetOrAdd(file.FilePath,new FileStream(file.FilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Write));
+                var fs = GetFileStream(file.FilePath);
                 fs.Seek((long)globalOffset, SeekOrigin.Begin);
                 await fs.WriteAsync(pieceResult.Buf, (int)pieceBuffOffset, (int)toWrite);
                 await fs.FlushAsync();
@@ -65,6 +65,9 @@ public class DiskManager : IDisposable
             
             if (remaining == 0) break;
         }
+
+        if (remaining != 0)
+            throw new IOException("Piece data extends beyond the configured torrent files");
 
         // Write to the state file to resume download if interrupted
         await _stateLock.WaitAsync();
@@ -93,12 +96,41 @@ public class DiskManager : IDisposable
         _stateFileStream.Seek(0, SeekOrigin.Begin);
         
         // Read the bitfield from the file (if it exists and has the right size)
-        if (_stateFileStream.Length >= bitfieldSizeInBytes)
+        if (_stateFileStream.Length == bitfieldSizeInBytes)
         {
-            _stateFileStream.Read(bitfield, 0, bitfieldSizeInBytes);
+            _stateFileStream.Seek(0, SeekOrigin.Begin);
+            _stateFileStream.ReadExactly(bitfield);
         }
         
         return bitfield;
+    }
+
+    public async Task ClearPieceFromState(uint index)
+    {
+        await _stateLock.WaitAsync();
+        try
+        {
+            Bitfield.ClearPiece(MyBitfield, index);
+            _stateFileStream.Seek(0, SeekOrigin.Begin);
+            await _stateFileStream.WriteAsync(MyBitfield);
+            _stateFileStream.SetLength(MyBitfield.Length);
+            await _stateFileStream.FlushAsync();
+        }
+        finally
+        {
+            _stateLock.Release();
+        }
+    }
+
+    private FileStream GetFileStream(string filePath)
+    {
+        return _filesStreams.GetOrAdd(filePath, path => new Lazy<FileStream>(() =>
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite,
+                4096, FileOptions.Asynchronous);
+        })).Value;
     }
    
     // return the piece from disk, if it does not exist return an empty piece
@@ -126,8 +158,7 @@ public class DiskManager : IDisposable
 
             try
             {
-                var fs = _filesStreams.GetOrAdd(file.FilePath,
-                    new FileStream(file.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read));
+                var fs = GetFileStream(file.FilePath);
 
                 fs.Seek((long)globalOffset, SeekOrigin.Begin);
                 var read = await fs.ReadAsync(buffer, (int)pieceBuffOffset, (int)toRead);
@@ -150,6 +181,7 @@ public class DiskManager : IDisposable
             if (remaining == 0) break;
         }
 
+        if (remaining != 0) return new PieceResult(index, []);
         return new PieceResult(index, buffer);
     }
     
@@ -158,7 +190,7 @@ public class DiskManager : IDisposable
     {
         foreach (var stream in _filesStreams.Values)
         {
-            stream.Dispose();
+            if (stream.IsValueCreated) stream.Value.Dispose();
         }
         _filesStreams.Clear();
 

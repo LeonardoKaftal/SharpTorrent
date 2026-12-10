@@ -128,4 +128,24 @@ public class MessageTest
         var expectedBytesDownloaded = (uint) pieceMessagePayload.Length - 8;
         n.Should().Be(expectedBytesDownloaded);
     }
+
+    [Fact]
+    public async Task PeerConnection_RejectsOversizedFrameBeforeAllocatingPayload()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var sender = new TcpClient();
+        var endpoint = (IPEndPoint)listener.LocalEndpoint;
+        var connectTask = sender.ConnectAsync(endpoint.Address, endpoint.Port);
+        using var receiver = await listener.AcceptTcpClientAsync();
+        await connectTask;
+
+        var length = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(length, 16 * 1024 * 1024 + 1);
+        await sender.GetStream().WriteAsync(length);
+
+        var act = async () => await PeerConnection.ReadMessageAsync(receiver);
+
+        await act.Should().ThrowAsync<ProtocolViolationException>();
+    }
 }

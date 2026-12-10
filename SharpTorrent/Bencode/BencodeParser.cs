@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Globalization;
 using System.Text;
 
 namespace SharpTorrent.Bencode;
@@ -7,11 +8,16 @@ public class BencodeParser
 {
    // global index to traverse the bencode
    private int _index  = 0;
+   public byte[]? InfoBytes { get; private set; }
    
    public object ParseBencode(byte[] bencode)
    {
+      _index = 0;
+      InfoBytes = null;
       if (bencode.Length == 0) throw new FormatException($"Invalid bencode: Is empty");
-      var parsedValue = ParseValue(bencode);
+      var parsedValue = ParseValue(bencode, isRoot: true);
+      if (_index != bencode.Length)
+         throw new FormatException("Invalid bencode: trailing data after root value");
       switch (parsedValue)
       {
          case Dictionary<string, object> dictionary:
@@ -27,20 +33,21 @@ public class BencodeParser
       throw new FormatException("Invalid bencode: impossible to parse the bencode");
    }
 
-   private object ParseValue(byte[] bencode)
+   private object ParseValue(byte[] bencode, bool isRoot = false)
    {
+      if (_index >= bencode.Length) throw new FormatException("Invalid bencode: unexpected end of input");
       var c = (char)(bencode[_index]);
       
       return c switch
       {
-         'd' => HandleDictionary(bencode),
+         'd' => HandleDictionary(bencode, isRoot),
          'i' => HandleInteger(bencode),
          'l' => HandleList(bencode),
          _ => HandleString(bencode)
       };
    }
 
-   private Dictionary<string, object> HandleDictionary(byte[] bencode)
+   private Dictionary<string, object> HandleDictionary(byte[] bencode, bool isRoot)
    {
       _index++; // skip 'd'
       var result = new Dictionary<string, object>();
@@ -50,6 +57,7 @@ public class BencodeParser
         var key = HandleString(bencode);
         if (_index >= bencode.Length)
             throw new FormatException("Invalid bencode: unexpected end in dictionary");
+        var valueStart = _index;
         object value;
         switch (key)
         {
@@ -74,6 +82,8 @@ public class BencodeParser
               value = ParseValue(bencode);
               break;
         }
+        if (isRoot && key == "info")
+           InfoBytes = bencode[valueStart.._index];
         result.Add(key, value);
       }
 
@@ -89,17 +99,14 @@ public class BencodeParser
       // skip l
       _index++;
       
-      char c;
       List<object> toReturn = [];
 
-      do
+      while (_index < bencode.Length && bencode[_index] != 'e')
       {
          var value = ParseValue(bencode);
          toReturn.Add(value);
-
-         if (_index == bencode.Length) throw new FormatException("Invalid bencode: the list is not closed");
-         c = (char)(bencode[_index]);
-      } while (c != 'e');
+      }
+      if (_index >= bencode.Length) throw new FormatException("Invalid bencode: the list is not closed");
       
       // skip e
       _index++;
@@ -110,20 +117,15 @@ public class BencodeParser
    private string HandleString(byte[] bencode)
    {
       var start = _index;
-      var end = _index;
-      var c = (char) (bencode[end]);
-      
-      while (char.IsDigit(c))
-      {
+      while (_index < bencode.Length && bencode[_index] >= '0' && bencode[_index] <= '9')
          _index++;
-         end++;
-         c = (char)bencode[end];
-      }
       
       // if start == _index then it means a lenght has not been extracted because there were no numeric chars
       if (start == _index) throw new FormatException($"Invalid bencode: string at index {_index} miss length");
 
-      var length= int.Parse(new ReadOnlySpan<byte>(bencode, start: start, length: end - start));
+      var length = ParseStringLength(bencode, start, _index);
+      if (_index >= bencode.Length || bencode[_index] != ':')
+         throw new FormatException("Invalid bencode: string miss : at index " + _index);
       if (length == 0)
       {
          // skip :
@@ -131,11 +133,10 @@ public class BencodeParser
          return "";
       }
       
-      if (_index + length >= bencode.Length)
+      if (length > bencode.Length - _index - 1)
          throw new FormatException($"Invalid bencode: current index: {_index}" +
                                    $"+ string length {length} exceed bencode length");
 
-      if (bencode[_index] != ':') throw new FormatException("Invalid bencode: string miss : at index " + _index);
       // skip :
       _index++;
 
@@ -152,23 +153,20 @@ public class BencodeParser
       _index++;
       
       var start = _index;
-      var end = _index; 
-      
-      var c = (char)bencode[_index];
-
-      while (c != 'e' && _index != bencode.Length) 
-      {
-         if (!char.IsDigit(c) && c != '-') throw new FormatException($"Invalid bencode: at index {_index} there is not a number");
-         end++; 
-         _index++;
-         c = (char)bencode[_index];
-      }
+      while (_index < bencode.Length && bencode[_index] != 'e') _index++;
       
       // index out of bounds, it misses the e for closing the integer 
       if (_index == bencode.Length) throw new FormatException("Invalid bencode: the dictionary is not closed");
 
-      var numStr = Encoding.ASCII.GetString(bencode, start, end - start);
-      var num = long.Parse(numStr);
+      var number = new ReadOnlySpan<byte>(bencode, start, _index - start);
+      if (number.IsEmpty) throw new FormatException("Invalid bencode: integer is empty");
+      var digitStart = number[0] == '-' ? 1 : 0;
+      if (digitStart == number.Length ||
+          number[digitStart..].IndexOfAnyExceptInRange((byte)'0', (byte)'9') >= 0 ||
+          (number.Length - digitStart > 1 && number[digitStart] == '0') ||
+          (digitStart == 1 && number.Length == 2 && number[1] == '0') ||
+          !long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var num))
+         throw new FormatException("Invalid bencode: integer is invalid");
       
       // skip e
       _index++;
@@ -179,20 +177,15 @@ public class BencodeParser
    private byte[] HandleNonUtf8String(byte[] bencode)
    {
       var start = _index;
-      var end = _index;
-      var c = (char) (bencode[end]);
-      
-      while (char.IsDigit(c))
-      {
+      while (_index < bencode.Length && bencode[_index] >= '0' && bencode[_index] <= '9')
          _index++;
-         end++;
-         c = (char)bencode[end];
-      }
       
       // if start == _index then it means a lenght has not been extracted because there were no numeric chars
       if (start == _index) throw new FormatException($"Invalid bencode: string at index {_index} miss length");
 
-      var length= int.Parse(new ReadOnlySpan<byte>(bencode, start: start, length: end - start));
+      var length = ParseStringLength(bencode, start, _index);
+      if (_index >= bencode.Length || bencode[_index] != ':')
+         throw new FormatException("Invalid bencode: string miss : at index " + _index);
       if (length == 0)
       {
          // skip :
@@ -200,11 +193,10 @@ public class BencodeParser
          return [];
       }
       
-      if (_index + length >= bencode.Length)
+      if (length > bencode.Length - _index - 1)
          throw new FormatException($"Invalid bencode: current index: {_index}" +
                                    $"+ string length {length} exceed bencode length");
 
-      if (bencode[_index] != ':') throw new FormatException("Invalid bencode: string miss : at index " + _index);
       // skip :
       _index++;
 
@@ -212,5 +204,12 @@ public class BencodeParser
       _index += length;
       
       return content.ToArray();
+   }
+
+   private static int ParseStringLength(byte[] bencode, int start, int end)
+   {
+      if (!int.TryParse(new ReadOnlySpan<byte>(bencode, start, end - start), out var length) || length < 0)
+         throw new FormatException("Invalid bencode: invalid string length");
+      return length;
    }
 }

@@ -9,17 +9,28 @@ namespace SharpTorrent.P2P;
 
 public class PeerConnection(Peer peer): IDisposable
 {
+    private const uint MaxMessageLength = 16 * 1024 * 1024;
     private readonly TcpClient _peerSocket = new();
     public readonly Peer ConnectedPeer = peer;
     public byte[] Bitfield { get; private set; } = [];
     public bool IsChocked;
 
-    public async Task<TorrentMessage> ReadMessageAsync()
+    public void SetBitfield(byte[] bitfield, uint pieceCount)
     {
-        return await ReadMessageAsync(_peerSocket);
+        var expectedLength = (int)((pieceCount + 7) / 8);
+        if (bitfield.Length != expectedLength)
+            throw new ProtocolViolationException("Peer sent a bitfield with an invalid length");
+        Bitfield = bitfield;
     }
 
-    public static async Task<TorrentMessage> ReadMessageAsync(TcpClient peerSocket)
+    public async Task<TorrentMessage> ReadMessageAsync(CancellationToken cancellationToken = default)
+    {
+        return await ReadMessageAsync(_peerSocket, cancellationToken);
+    }
+
+    public static async Task<TorrentMessage> ReadMessageAsync(
+        TcpClient peerSocket,
+        CancellationToken cancellationToken = default)
     {
         var lengthBuff = new byte[4];
         var received = 0;
@@ -29,7 +40,7 @@ public class PeerConnection(Peer peer): IDisposable
             var segment = new ArraySegment<byte>(lengthBuff, received, lengthBuff.Length - received); 
             var bytesRead = await peerSocket
                 .GetStream()
-                .ReadAsync(segment);
+                .ReadAsync(segment, cancellationToken);
             
             if (bytesRead == 0)
                 throw new InvalidOperationException("Connection closed by peer");
@@ -41,6 +52,8 @@ public class PeerConnection(Peer peer): IDisposable
         
         // keep alive
         if (messageLength == 0) return new TorrentMessage(lengthBuff);
+        if (messageLength > MaxMessageLength)
+            throw new ProtocolViolationException($"Peer message length {messageLength} exceeds the supported limit");
 
         var messageBuff = new byte[messageLength];
         received = 0;
@@ -50,7 +63,7 @@ public class PeerConnection(Peer peer): IDisposable
             var segment = new ArraySegment<byte>(messageBuff, received, (int) messageLength - received);
             var bytesRead = await peerSocket
                 .GetStream()
-                .ReadAsync(segment);
+                .ReadAsync(segment, cancellationToken);
             
             
             if (bytesRead == 0)
@@ -66,21 +79,20 @@ public class PeerConnection(Peer peer): IDisposable
         return new TorrentMessage(fullMessage);    
     }
 
-    public async Task<TorrentMessage> ReadMessageWithTimerAsync(TimeSpan timeout)
+    public async Task<TorrentMessage?> ReadMessageWithTimerAsync(TimeSpan timeout)
     {
-        var timerTask = Task.Delay(timeout);
-        var readMessageTask = ReadMessageAsync();
-
-        // read message with timer
-        var finishedTask = await Task.WhenAny(timerTask, readMessageTask);
-
-        if (finishedTask == timerTask) 
-            throw new TimeoutException("Timeout while reading message");
-            
-        return await readMessageTask; 
+        using var cancellationSource = new CancellationTokenSource(timeout);
+        try
+        {
+            return await ReadMessageAsync(cancellationSource.Token);
+        }
+        catch (OperationCanceledException) when (cancellationSource.IsCancellationRequested)
+        {
+            return null;
+        }
     }
     
-    public async Task EstablishConnection(byte[] infoHash, string clientPeerId)
+    public async Task EstablishConnection(byte[] infoHash, string clientPeerId, uint pieceCount)
     {
         Singleton.Logger.LogInformation("Trying to establish valid TCP connection with peer {Ip}", ConnectedPeer.ToString());
         
@@ -93,7 +105,7 @@ public class PeerConnection(Peer peer): IDisposable
 
         await connTask;
         await HandshakePeer(_peerSocket.Client, infoHash, clientPeerId);
-        await ReceiveBitfield();
+        await ReceiveBitfield(pieceCount);
         
         Singleton.Logger.LogInformation("Successfully established connection with peer {Ip}", ConnectedPeer.ToString());
     }
@@ -114,22 +126,43 @@ public class PeerConnection(Peer peer): IDisposable
         Singleton.Logger.LogInformation("Received valid handshake from peer {Ip}", ConnectedPeer.ToString());
     }
 
-    private async Task ReceiveBitfield()
+    private async Task ReceiveBitfield(uint pieceCount)
     {
         Singleton.Logger.LogInformation("Trying to receive bitfield from {Ip}", ConnectedPeer.ToString());
-        
-        TorrentMessage parsedMessage;
-        do
+        Bitfield = new byte[(int)((pieceCount + 7) / 8)];
+        using var cancellationSource = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        while (!cancellationSource.IsCancellationRequested)
         {
-            parsedMessage = await ReadMessageWithTimerAsync(TimeSpan.FromSeconds(6));
-        } 
-        while (parsedMessage.Type == MessageType.KeepAlive);
-        
-        if (parsedMessage.Type != MessageType.Bitfield) 
-            throw new ProtocolViolationException($"Expected Bitfield message but got {parsedMessage.Type}");
-            
-        Singleton.Logger.LogInformation("Successfully received Bitfield from {Ip}", ConnectedPeer.ToString());
-        Bitfield = parsedMessage.Payload;
+            TorrentMessage parsedMessage;
+            try
+            {
+                parsedMessage = await ReadMessageAsync(cancellationSource.Token);
+            }
+            catch (OperationCanceledException) when (cancellationSource.IsCancellationRequested)
+            {
+                break;
+            }
+
+            switch (parsedMessage.Type)
+            {
+                case MessageType.Bitfield:
+                    SetBitfield(parsedMessage.Payload, pieceCount);
+                    Singleton.Logger.LogInformation("Successfully received Bitfield from {Ip}", ConnectedPeer.ToString());
+                    return;
+                case MessageType.Have:
+                    var index = parsedMessage.ParseHave();
+                    if (index >= pieceCount)
+                        throw new ProtocolViolationException("Peer sent a Have message with an invalid piece index");
+                    SharpTorrent.P2P.Bitfield.SetPiece(Bitfield, index);
+                    break;
+                case MessageType.Choke:
+                    IsChocked = true;
+                    break;
+                case MessageType.Unchoke:
+                    IsChocked = false;
+                    break;
+            }
+        }
     }
     
     public async Task SendMessageAsync(byte[] msg)
